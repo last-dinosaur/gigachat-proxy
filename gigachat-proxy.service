@@ -1,0 +1,13 @@
+[Unit]
+Description=GigaChat OpenAI-compatible proxy for nanobot (127.0.0.1:8772)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/gigachat/env
+ExecStart=/usr/bin/python3 %h/gigachat/gigachat_proxy.py
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
