@@ -38,6 +38,9 @@ google-genai и съел бы 100–200 МБ. На Pi 3B с 280 МБ свобо�
   а также на макете через официальный OpenAI SDK. Цифры по пакетам токенов актуальны на декабрь 2026.
 - Защита от зацикливания: три одинаковых вызова функции подряд, и прокси переспрашивает модель без функций
   (`GIGACHAT_LOOP_LIMIT` в env).
+- Пустой обрезанный ответ: иногда GigaChat тратит весь `max_tokens` и не выдаёт ни текста, ни вызова
+  функции. Прокси отвечает на это ошибкой 502 `server_error`, а не пустым 200, чтобы nanobot ушёл
+  в `fallbackModels`. Поэтому заголовки стрима отправляются только с первым непустым куском.
 
 ## Установка
 
@@ -131,6 +134,8 @@ python3 -m json.tool ~/.nanobot/config.json > /dev/null && systemctl --user rest
 
 ## Обслуживание
 - Проверка живости без трат токенов: `curl -s http://127.0.0.1:8772/v1/models` (проверяет и прокси, и ключ).
+- `curl -s http://127.0.0.1:8772/health` отдаёт `"busy": true`, пока идёт генерация. В это время
+  `/v1/models` может получить от GigaChat 429: поток один. Это не квота, мониторинг должен это учитывать.
 - Сменить ключ: `~/.config/gigachat/env` → `systemctl --user restart gigachat-proxy`. Nanobot не трогать.
 - Логи: `journalctl --user-unit gigachat-proxy -n 50 -o cat`. Тексты переписки не пишутся.
 
@@ -139,6 +144,8 @@ python3 -m json.tool ~/.nanobot/config.json > /dev/null && systemctl --user rest
 |---|---|
 | `/v1/models` → 401 с «OAuth» | ключ авторизации не тот или scope не `GIGACHAT_API_PERS`. Вставлять именно «Ключ авторизации», без `Basic ` |
 | 402 | кончился пакет токенов этой модели. Возьми другую (Lite/Pro/Ultra) |
+| `/v1/models` → 429 Too Many Requests | идёт генерация, а поток один (см. `"busy"` в `/health`). Не квота, повтори позже |
+| 502 «empty response truncated by max_tokens» | модель упёрлась в лимит и ничего не выдала. nanobot перейдёт на запасную модель, если она задана |
 | 429 «занят другим запросом» | второй запрос ждал дольше 80 с. Нормально при субагентах, nanobot повторит |
 | 422 / 400 про functions или schema | GigaChat не принял описание какого-то инструмента. Включи `GIGACHAT_LOG_BODY=1` в env, рестарт прокси, повтори и открой issue с куском журнала (без ключей) |
 | `CERTIFICATE_VERIFY_FAILED` | нет или не тот `russian_trusted_root_ca.pem` рядом с `gigachat_proxy.py` |

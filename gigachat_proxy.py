@@ -426,14 +426,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def send_error_json(self, code, message):
-        kind = {401: "authentication_error", 402: "insufficient_quota", 429: "rate_limit_exceeded"}
+        kind = {401: "authentication_error", 402: "insufficient_quota", 429: "rate_limit_exceeded",
+                502: "server_error"}
         self.send_json(code, {"error": {"message": message, "type": kind.get(code, "api_error"),
                                         "code": code}})
 
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
         if path == "/health":
-            return self.send_json(200, {"ok": True, "token_until": int(TOKEN.expires)})
+            busy = not SLOT.acquire(blocking=False)
+            if not busy:
+                SLOT.release()
+            return self.send_json(200, {"ok": True, "busy": busy, "token_until": int(TOKEN.expires)})
         if path in ("/v1/models", "/models"):
             try:
                 conn, r = upstream("GET", "/models")
@@ -484,7 +488,14 @@ class Handler(BaseHTTPRequestHandler):
                     d = json.loads(r.read())
                     resp = convert_response(d, model)
                     usage = resp.get("usage")
-                    self.send_json(200, resp)
+                    ch = (resp.get("choices") or [{}])[0]
+                    m = ch.get("message") or {}
+                    if (ch.get("finish_reason") == "length" and not m.get("tool_calls")
+                            and not (m.get("content") or "").strip()):
+                        log(f"{model}: пустой ответ, обрезан по лимиту токенов → 502 для fallback")
+                        self.send_error_json(502, "GigaChat: server_error: empty response truncated by max_tokens")
+                    else:
+                        self.send_json(200, resp)
             finally:
                 conn.close()
             log(f"{model}: {len(payload['messages'])} сообщ., {len(payload.get('functions', []))} функц., "
@@ -497,12 +508,12 @@ class Handler(BaseHTTPRequestHandler):
             SLOT.release()
 
     def relay_stream(self, r, model, include_usage):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
+        # Заголовки 200 OK шлём только когда пришёл осмысленный кусок (текст не из одних
+        # пробелов или вызов функции). Если GigaChat упёрся в лимит токенов и не выдал
+        # ничего полезного, отвечаем ошибкой 502 — тогда nanobot переключится на запасную модель.
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
+        started = False
+        pending = []
 
         def emit(choices, usage=None):
             obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
@@ -512,7 +523,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.flush()
 
-        emit([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
+        def start():
+            nonlocal started
+            if started:
+                return
+            started = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            emit([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
+            for text in pending:
+                emit([{"index": 0, "delta": {"content": text}, "finish_reason": None}])
+            pending.clear()
+
         fc_name, fc_args, fc_obj, state_id = "", "", None, None
         finish, usage = None, None
         while True:
@@ -544,9 +569,19 @@ class Handler(BaseHTTPRequestHandler):
                     elif isinstance(a, str):
                         fc_args += a
                 elif delta.get("content"):
-                    emit([{"index": 0, "delta": {"content": delta["content"]}, "finish_reason": None}])
+                    if started:
+                        emit([{"index": 0, "delta": {"content": delta["content"]}, "finish_reason": None}])
+                    else:
+                        pending.append(delta["content"])
+                        if delta["content"].strip():
+                            start()
                 if c.get("finish_reason"):
                     finish = c["finish_reason"]
+        if not started and not fc_name and finish == "length":
+            log(f"{model}: пустой ответ, обрезан по лимиту токенов (usage {usage}) → 502 для fallback")
+            self.send_error_json(502, "GigaChat: server_error: empty response truncated by max_tokens")
+            return usage
+        start()
         if fc_name:
             call = tool_call_from({"name": fc_name, "arguments": fc_obj if fc_obj is not None
                                    else (fc_args or "{}")}, state_id)
